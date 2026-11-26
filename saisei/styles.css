@@ -3,3 +3,17 @@
 @media(max-width:760px){.app-shell{padding:10px}.workspace{grid-template-columns:minmax(0,1fr)}.title-row{margin:6px 0 12px}.panel{padding:12px}.record-column{grid-template-columns:1fr}.branch-list{max-height:280px}.playing-card{width:39px;height:55px;min-height:55px;font-size:1.22rem}.settings-grid{grid-template-columns:1fr}.section-heading select{max-width:180px}.navigation button{padding:8px 9px}.field-zone{min-height:130px}.move-panel{scroll-margin:12px}.branch-button.variation{margin-left:9px;width:calc(100% - 9px)}}
 @media(prefers-reduced-motion:no-preference){.playing-card{transition:transform .12s,background .12s}}
 #gameSelectLabel{white-space:nowrap}
+.move-panel h3{margin:0;font-size:.9rem}
+#composeArea{margin-top:12px}
+.selection-cards{align-items:center;min-height:44px;margin-top:8px}
+.selection-cards .playing-card{width:36px;height:48px;min-height:48px;font-size:1.12rem}
+.factor-field{margin-top:12px;padding:12px;border:1px solid #bfd5ed;border-radius:9px;background:var(--accent-soft)}
+.factor-actions{display:flex;align-items:center;gap:5px}
+.factor-op{font-weight:750}
+.trump-table{width:100%;table-layout:fixed;border-collapse:collapse;margin:9px 0;font-size:.81rem}
+.trump-table th,.trump-table td{vertical-align:top;text-align:left;padding:7px 4px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.trump-table th:nth-child(2){width:3em;text-align:center;color:var(--muted)}
+.trump-table th[scope=row]{font-weight:500}
+.trump-value{display:block;font-size:.75rem;font-variant-numeric:tabular-nums;color:var(--muted)}
+.trump-tag{display:inline-block;margin:3px 3px 0 0;padding:0 4px;border-radius:4px;background:var(--accent-soft);color:var(--accent-dark)}
+.trump-tag-difficult{background:#fff1da;color:#754f17}

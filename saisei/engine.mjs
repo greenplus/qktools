@@ -162,13 +162,33 @@ function newState(game, rule, initialDeck) {
   }
   const deck = initialDeck ? clone(initialDeck) : remaining.map((_, i) => ({ id: `d${i}`, rank: null, source: '未判明' }));
   const turn = game.turns[0]?.player ?? game.players[0];
-  return { state: { players: [...game.players], hands, deck, reserve: [], field: null, turn, revolution: game.turns[0]?.revolution ?? false, rule: { ...DEFAULT_RULE, ...rule }, winner: null, drawn: '', notes: [], flowCount: 0 }, remaining };
+  return { state: { players: [...game.players], hands, deck, publicStock: [{ count: deck.length }], reserve: [], field: null, turn, firstPlayer: turn, revolution: game.turns[0]?.revolution ?? false, rule: { ...DEFAULT_RULE, ...rule }, winner: null, drawn: '', notes: [], flowCount: 0 }, remaining };
 }
 function other(state, player) { return state.players.find(p => p !== player); }
+function appendStock(state, cards, unordered = false) {
+  state.publicStock ??= [{ count: state.deck.length }];
+  if (cards.length) state.publicStock.push({ count: cards.length, ranks: cards.map(c => c.rank), unordered });
+  state.deck.push(...cards);
+}
+function shiftStock(state) {
+  state.publicStock ??= [{ count: state.deck.length }];
+  while (state.publicStock[0]?.count === 0) state.publicStock.shift();
+  const batch = state.publicStock[0];
+  if (batch?.ranks && (batch.unordered ? !batch.ranks.includes(state.deck[0]?.rank) : batch.ranks[0] !== state.deck[0]?.rank)) {
+    state.publicStock = [{ count: state.deck.length - 1 }];
+    return state.deck.shift();
+  }
+  if (batch) {
+    batch.count--;
+    if (batch.unordered) delete batch.ranks;
+    else batch.ranks?.shift();
+  }
+  return state.deck.shift();
+}
 function flow(state) {
   let returned = state.reserve;
   if (state.rule.returnMode === 'shuffle') returned = shuffle([...returned], Number(state.rule.seed) + state.flowCount);
-  state.deck.push(...returned); state.reserve = []; state.field = null; state.flowCount++;
+  appendStock(state, returned, true); state.reserve = []; state.field = null; state.flowCount++;
 }
 function recordedDraw(state, rank, pool, assignments, trace) {
   if (!state.deck.length) fail(`山札が空なのに ${rank} のドローがあります。`);
@@ -183,16 +203,21 @@ function recordedDraw(state, rank, pool, assignments, trace) {
     }
     if (index < 0) fail(`山札内に記録された ${rank} がありません。札の不足は推測で追加しません。`);
     top = state.deck.splice(index, 1)[0]; state.deck.unshift(top);
+    const batch = state.publicStock?.find(entry => entry.count > 0);
+    if (index >= (batch?.count ?? 0) || !batch?.unordered) state.publicStock = [{ count: state.deck.length }];
     state.notes.push(`山札順序調整: 記録の ${rank} を優先（シャッフル等の可能性）。`);
   }
-  const card = state.deck.shift(); trace?.push(card.id); state.hands[state.turn].push(card); return card;
+  const card = shiftStock(state); trace?.push(card.id); state.hands[state.turn].push(card); return card;
 }
-function replayTurn(before, turn, pool, assignments, trace) {
+function replayTurn(before, turn, pool, assignments, trace, captureDraw) {
   const state = clone(before); state.notes = []; state.drawn = '';
   if (state.winner) fail('終局後に着手があります。');
   if (state.turn !== turn.player) fail(`手番は ${state.turn} ですが、${turn.player} の記録があります。`);
   if (turn.revolution !== state.revolution) fail('[R] と革命状態が一致しません。');
-  if (turn.draw) recordedDraw(state, turn.draw, pool, assignments, trace);
+  if (turn.draw) {
+    recordedDraw(state, turn.draw, pool, assignments, trace);
+    if (captureDraw) captureDraw({ ...clone(state), drawn: turn.draw });
+  }
   if (turn.pass) { flow(state); state.turn = other(state, turn.player); }
   else if (turn.penalty !== null) {
     takeCards(state.hands[turn.player], turn.display + turn.material);
@@ -203,7 +228,7 @@ function replayTurn(before, turn, pool, assignments, trace) {
     state.hands[turn.player] = taken.remaining;
     const displayCards = taken.found.slice(0, turn.display.length);
     state.reserve.push(...displayCards);
-    state.deck.push(...taken.found.slice(turn.display.length));
+    appendStock(state, taken.found.slice(turn.display.length));
     if (turn.tags.includes('GC') || turn.tags.includes('IN')) { flow(state); state.turn = turn.player; }
     else {
       state.field = { cards: displayCards, number: numeric(turn.display, turn.jokerValues).toString(), player: turn.player, notation: turn.display + (turn.expression ? `=${turn.expression}` : '') };
@@ -228,19 +253,25 @@ export function reconstruct(game, rule = DEFAULT_RULE) {
   }
   const tail = shuffle(first.remaining, rule.seed ?? DEFAULT_RULE.seed);
   const initialDeck = first.state.deck.map(card => assignments.get(card.id) ?? { ...card, rank: tail.shift(), source: '補完' });
-  const second = newState(game, rule, initialDeck), frames = [second.state], traces = [];
+  const second = newState(game, rule, initialDeck), frames = [second.state], traces = [], drawFrames = [];
   state = second.state;
-  for (const turn of game.turns) { const trace = []; state = replayTurn(state, turn, [], new Map(), trace); assertConservation(state); frames.push(state); traces.push(trace); }
+  for (const turn of game.turns) {
+    const trace = [];
+    drawFrames.push(null);
+    state = replayTurn(state, turn, [], new Map(), trace, frame => { drawFrames[drawFrames.length - 1] = frame; });
+    assertConservation(state);
+    frames.push(state);
+    traces.push(trace);
+  }
   if (legacyRevolution && game.turns.some(turn => turn.revolution)) frames[0].notes.push('旧数譜の省略された [R] を [RR] の記録から復元しました。');
   assertConservation(frames[0]);
   // At every position, use future observed draws of cards already in this deck.
   // Returned cards still outside this deck are excluded. This also learns a
   // shuffled returned batch instead of blindly assuming FIFO after a flow.
-  for (let f = 0; f < frames.length; f++) {
-    const current = frames[f];
+  function inferDeck(current, start, skip = 0) {
     const available = new Set(current.deck.map(c => c.id)), seen = new Set(), ordered = [];
     // A card may cycle through the deck more than once; only its first future draw matters.
-    for (let t = f; t < traces.length; t++) for (const id of traces[t]) {
+    for (let t = start; t < traces.length; t++) for (const id of traces[t].slice(t === start ? skip : 0)) {
       if (available.has(id) && !seen.has(id)) { seen.add(id); ordered.push(id); }
     }
     const byId = new Map(current.deck.map(c => [c.id, c]));
@@ -250,14 +281,16 @@ export function reconstruct(game, rule = DEFAULT_RULE) {
       current.deck = inferred;
     }
   }
-  return { game: clone(game), frames, initialDeck };
+  frames.forEach((frame, i) => inferDeck(frame, i));
+  drawFrames.forEach((frame, i) => { if (frame) inferDeck(frame, i, 1); });
+  return { game: clone(game), frames, drawFrames, initialDeck };
 }
 export function draw(before) {
   const state = clone(before); state.notes = [];
   if (state.winner) fail('すでに終局しています。');
   if (state.drawn) fail('このターンはドロー済みです。');
   if (!state.deck.length) fail('山札が空です。');
-  const card = state.deck.shift(); state.hands[state.turn].push(card); state.drawn = card.rank;
+  const card = shiftStock(state); state.hands[state.turn].push(card); state.drawn = card.rank;
   if (isFilled(card)) state.notes.push(`補完した山札から ${card.rank} を引きました。`);
   assertConservation(state); return state;
 }
@@ -292,13 +325,13 @@ export function play(before, input) {
     if (!valid) {
       const count = state.rule.penalty === 'one' ? 1 : state.rule.penalty === 'field' ? turn.display.length : turn.display.length + turn.material.length;
       turn.penalty = '';
-      for (let i = 0; i < count && state.deck.length; i++) { const card = state.deck.shift(); state.hands[turn.player].push(card); turn.penalty += card.rank; if (isFilled(card)) state.notes.push(`ペナルティ札 ${card.rank} は補完です。`); }
+      for (let i = 0; i < count && state.deck.length; i++) { const card = shiftStock(state); state.hands[turn.player].push(card); turn.penalty += card.rank; if (isFilled(card)) state.notes.push(`ペナルティ札 ${card.rank} は補完です。`); }
       state.notes.push('数の判定に失敗したため、札を手元に残してペナルティを受けました。');
       flow(state); state.turn = other(state, turn.player);
     } else {
       state.hands[turn.player] = taken.remaining;
       const shown = taken.found.slice(0, turn.display.length);
-      state.reserve.push(...shown); state.deck.push(...taken.found.slice(turn.display.length));
+      state.reserve.push(...shown); appendStock(state, taken.found.slice(turn.display.length));
       // In ordinary rules, 57/1729 special effects apply to normal play only.
       if (singleton || (!turn.expression && number === 57n)) { turn.tags.push(singleton ? 'IN' : 'GC'); flow(state); state.turn = turn.player; }
       else {
@@ -317,12 +350,12 @@ export function editDeck(before, text) {
   const state = clone(before), desired = ranks(text, true), pool = [...state.deck], deck = [];
   if (desired.length !== pool.length) fail(`山札は現在の ${pool.length} 枚すべてを指定してください。`);
   for (const rank of desired) { const i = pool.findIndex(card => card.rank === rank); if (i < 0) fail('山札の札の種類・枚数を変えることはできません。順番だけを編集してください。'); const card = pool.splice(i, 1)[0]; deck.push({ ...card, originSource: card.originSource ?? card.source, source: '手動設定' }); }
-  state.deck = deck; state.notes = ['山札の順番を手動設定しました。']; assertConservation(state); return state;
+  state.deck = deck; state.publicStock = [{ count: deck.length }]; state.notes = ['山札の順番を手動設定しました。']; assertConservation(state); return state;
 }
 export function createSession(text, rule = DEFAULT_RULE, gameIndex = 0) {
   const games = parseKifu(text), replay = reconstruct(games[gameIndex] ?? fail('対局がありません。'), rule);
   const nodes = replay.frames.map((state, index) => ({ id: index, parent: index ? index - 1 : null, children: index < replay.frames.length - 1 ? [index + 1] : [], main: true, label: index ? notation(replay.game.turns[index - 1]) : '初期局面', line: index ? notation(replay.game.turns[index - 1]) : '', state, depth: index }));
-  return { version: 1, text, rule: { ...DEFAULT_RULE, ...rule }, gameIndex, games, nodes, current: 0, mainEnd: nodes.length - 1 };
+  return { version: 1, text, rule: { ...DEFAULT_RULE, ...rule }, gameIndex, games, nodes, drawFrames: replay.drawFrames, current: 0, mainEnd: nodes.length - 1 };
 }
 export function addNode(session, state, label, line = '') {
   const parent = session.nodes[session.current];
@@ -356,6 +389,12 @@ export function validateSession(value) {
     if (typeof node.line !== 'string' || typeof node.label !== 'string') fail('着手が不正です。');
   }
   value.games = fresh.games; value.mainEnd = fresh.mainEnd;
+  value.drawFrames = fresh.drawFrames;
   if (value.nodes.length <= value.mainEnd || value.nodes.slice(0, value.mainEnd + 1).some((node, i) => node.line !== fresh.nodes[i].line || !node.main)) fail('本譜の記録が不正です。');
+  fresh.nodes.forEach((node, i) => {
+    value.nodes[i].state.publicStock = node.state.publicStock;
+    value.nodes[i].state.firstPlayer = node.state.firstPlayer;
+  });
+  for (const node of value.nodes.slice(fresh.nodes.length)) node.state.firstPlayer = fresh.nodes[0].state.firstPlayer;
   return value;
 }

@@ -41,14 +41,28 @@
       </section>
       <section class="panel move-panel" id="movePanel">
         <div class="section-heading"><h2>検討の着手</h2><span id="draftDraw" class="microcopy"></span></div>
-        <div class="button-row"><button id="normalMode" class="mode-button active" aria-pressed="true">通常出し</button><button id="compositeMode" class="mode-button" aria-pressed="false">合成数出し</button></div>
-        <div id="composeArea"><div class="button-row"><button id="showTarget" class="target-button active" aria-pressed="true">見せ札に追加</button><button id="materialTarget" class="target-button" aria-pressed="false" hidden>材料札に追加</button><button id="multiplyBtn" class="ghost-button" hidden>×</button><button id="powerBtn" class="ghost-button" hidden>^</button><button id="undoSelectBtn" class="ghost-button">1つ戻す</button><button id="clearBtn" class="ghost-button">選び直す</button></div><div class="selection-box"><span>見せ札</span><strong id="shownSelection">—</strong><span id="materialLabel" hidden>材料式</span><strong id="materialSelection" hidden>—</strong></div><div id="jokerAssignments" class="joker-assignments"></div></div>
-        <div class="button-row move-actions"><button id="playBtn" class="primary-button">場に出す</button><button id="drawBtn" class="secondary-button">ドロー</button><button id="passBtn" class="ghost-button">パス</button></div>
+        <div id="composeArea">
+          <div class="section-heading"><h3>見せ札</h3><button id="clearBtn" class="ghost-button compact">選び直す</button></div>
+          <div id="shownSelection" class="cards selection-cards"></div>
+          <div id="jokerAssignments" class="joker-assignments"></div>
+        </div>
+        <div class="button-row move-actions"><button id="playBtn" class="primary-button">場に出す</button><button id="compositeMode" class="secondary-button" aria-expanded="false" aria-controls="factorField">合成数出し</button><button id="drawBtn" class="secondary-button">ドロー</button><button id="passBtn" class="ghost-button">パス</button></div>
+        <section id="factorField" class="factor-field" aria-labelledby="factorTitle" hidden>
+          <div class="section-heading"><h3 id="factorTitle">素因数場</h3><div class="factor-actions"><button id="multiplyBtn" class="ghost-button compact" aria-label="掛け算">×</button><button id="powerBtn" class="ghost-button compact" aria-label="累乗">^</button><button id="cancelComposite" class="ghost-button compact">解除</button></div></div>
+          <div id="materialSelection" class="cards selection-cards"></div>
+          <div id="factorJokers" class="joker-assignments"></div>
+        </section>
         <details class="secondary-details"><summary>札の表記を直接入力</summary><label class="field-label" for="moveInput">出札（例：QK、9=3^2、KXJ|X=K）</label><div class="input-row"><input id="moveInput" spellcheck="false" autocomplete="off"><button id="inputPlayBtn" class="secondary-button">着手</button></div></details>
       </section>
       <details class="panel" id="deckPanel"><summary>山札・再構成情報</summary><p class="microcopy">左が山札の上です。「補完」は数譜から未判明の札です。手札・予備軍とは別の札として管理しています。</p><div id="deckCards" class="deck-cards"></div><p id="deckSourceSummary" class="microcopy"></p><div id="positionNotes" class="position-notes"></div><label for="deckInput" class="field-label">山札の順番を編集</label><textarea id="deckInput" rows="3" spellcheck="false"></textarea><button id="applyDeckBtn" class="secondary-button">この順番で検討を分岐</button><p class="microcopy">今ある山札の順番だけを変えます。札の追加・削除はできません。</p></details>
     </div>
     <aside class="record-column">
+      <details id="trumpPanel" class="panel">
+        <summary>切り札アシスト</summary>
+        <p id="trumpStatus" class="microcopy" role="status"></p>
+        <table class="trump-table"><thead><tr><th scope="col" id="trumpFirst">先手</th><th scope="col">枚数</th><th scope="col" id="trumpSecond">後手</th></tr></thead><tbody id="trumpRows"></tbody></table>
+        <p class="microcopy">絶：相手に残り山札をすべて加えても返せない。確：公開情報から相手の現在の手札では返せない。難：5枚以上かつ2n−1桁未満。暫定：探索した範囲で最も強い候補。</p>
+      </details>
       <section class="panel branches-panel"><div class="section-heading"><h2>本譜と検討</h2><button id="renameBtn" class="ghost-button compact">検討に名前</button></div><div id="branchList" class="branch-list"></div></section>
       <section class="panel"><h2>保存・共有</h2><div class="button-row"><button id="saveSessionBtn" class="secondary-button">検討を保存</button><button id="shareBtn" class="secondary-button">この検討のリンク</button></div><details class="secondary-details"><summary>数譜をコピー・保存</summary><p id="exportLabel" class="microcopy"></p><div class="button-row"><button id="copyRouteBtn" class="ghost-button">現在の手順をコピー</button><button id="saveRouteBtn" class="ghost-button">現在の手順を保存</button><button id="copyMainBtn" class="ghost-button">本譜全体をコピー</button></div><pre id="routeText" class="raw-kifu"></pre></details><p class="microcopy">検討保存（JSON）と検討リンクには、山札・全分岐・現在の局面を含めます。作業はこのブラウザにも自動保存します。</p></section>
       <details class="panel"><summary>使い方・対応範囲</summary><p>本譜の好きな局面で「ここから検討」を押し、手番側の札をクリックして着手します。両者を自分で操作できます。別の手を選んでも元の分岐を残し、「戻る」や分岐一覧から比較できます。</p><p>ドローは1ターン1回です。合成数は「見せ札」と「材料式」に別々の札を使います。Xの代入値は札を選ぶと指定できます。失敗手は通常ルールに従ってペナルティになります。</p><p>山札は数譜全体から判明する札と順序を採用し、不明部分はseedで補完します。シャッフル等で順序が食い違う記録は、山札内の札を並べ直して追従します。存在しない札や不正な手札記録を勝手に追加することはありません。</p><p>通常54枚・2人戦に対応します。64ビットを超える数の検討着手はMiller–Rabin検査で判定し、検査通過と素数の証明を区別します。本譜の成功・失敗の記録は元数譜を採用します。</p><a href="./integration.html">素数大富豪＋・数譜DBから開く方法</a></details>

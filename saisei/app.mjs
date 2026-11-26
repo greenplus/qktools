@@ -2,8 +2,79 @@ import { DEFAULT_RULE, RANKS, isFilled, draw, editDeck, addNode, route, exportKi
 import { SAMPLE } from './sample.mjs';
 const $ = id => document.getElementById(id);
 const STORAGE = 'primeqk-replay-v1';
-let session = null, draft = null, flipped = false, analyzing = false, mode = 'normal', target = 'shown', shown = [], material = [], joker = new Map(), busy = false;
+let session = null, draft = null, replayDraw = false, flipped = false, analyzing = false, mode = 'normal', shown = [], material = [], joker = new Map(), busy = false;
 let archives = new Map();
+let trumpWorker = null, trumpState = null;
+const trumpCache = new WeakMap();
+try { $('trumpPanel').open = localStorage.getItem('primeqk-trump-visible') === 'true'; } catch { /* Optional preference. */ }
+$('trumpPanel').ontoggle = () => {
+  try { localStorage.setItem('primeqk-trump-visible', String($('trumpPanel').open)); } catch { /* Optional preference. */ }
+  if (session) renderTrump();
+};
+
+function showFirepower(rows) {
+  const body = $('trumpRows');
+  const headings = ['trumpFirst', 'trumpSecond'];
+  const state = current();
+  const first = state.firstPlayer ?? state.players[0];
+  const names = [first, state.players.find(player => player !== first)];
+  headings.forEach((id, i) => { $(id).textContent = `${i ? '後手' : '先手'} · ${names[i]}`; });
+  body.replaceChildren();
+  const tag = (cell, label, description) => {
+    const span = document.createElement('span');
+    span.className = 'trump-tag' + (label === '難' ? ' trump-tag-difficult' : '');
+    span.textContent = label;
+    span.title = description;
+    cell.append(span);
+  };
+  function makeCell(entry) {
+    const cell = document.createElement('td');
+    cell.textContent = entry.notation ?? (entry.complete ? '—' : '未発見');
+    if (entry.number) {
+      const value = document.createElement('span');
+      value.className = 'trump-value';
+      value.textContent = entry.number;
+      cell.append(value);
+    }
+    if (entry.label) tag(cell, entry.label, entry.label === '絶' ? '絶対的切り札' : '確定');
+    if (entry.difficult) tag(cell, '難', '実戦で知っている可能性が低い桁数');
+    if (!entry.complete) tag(cell, '暫定', '探索範囲内の最良候補');
+    if (entry.probable) tag(cell, '素数候補', '64ビットを超える数の素数判定');
+    return cell;
+  }
+  for (const [i, left] of rows[0].entries()) {
+    const row = document.createElement('tr');
+    const size = document.createElement('th');
+    size.scope = 'row';
+    size.textContent = left.size;
+    row.append(makeCell(left), size, makeCell(rows[1][i]));
+    body.append(row);
+  }
+  $('trumpStatus').textContent = state.revolution ? '革命中 · 小さい数が強い' : '大きい数が強い';
+}
+
+function renderTrump() {
+  const state = $('trumpPanel').open ? current() : null;
+  if (state === trumpState) return;
+  trumpState = state;
+  trumpWorker?.terminate();
+  trumpWorker = null;
+  if (!state) return;
+  if (trumpCache.has(state)) { showFirepower(trumpCache.get(state)); return; }
+  $('trumpRows').replaceChildren();
+  $('trumpStatus').textContent = '探索中…';
+  const worker = new Worker(new URL('./trump-worker.mjs', import.meta.url), { type: 'module' });
+  trumpWorker = worker;
+  worker.onmessage = ({ data }) => {
+    if (worker !== trumpWorker) return;
+    if (data.error) $('trumpStatus').textContent = `探索エラー: ${data.error}`;
+    else { trumpCache.set(state, data.rows); showFirepower(data.rows); }
+    worker.terminate();
+    trumpWorker = null;
+  };
+  worker.onerror = () => { if (worker === trumpWorker) $('trumpStatus').textContent = '探索を開始できませんでした。'; };
+  worker.postMessage(state);
+}
 const worker = new Worker(new URL('./worker.mjs', import.meta.url), { type: 'module' });
 let requestId = 0;
 const requests = new Map();
@@ -14,7 +85,7 @@ function message(text, error = false) { $('status').textContent = text; $('statu
 function current() { return draft ?? session.nodes[session.current].state; }
 function ruleFromUI() { return { penalty: $('penaltyRule').value, returnMode: $('returnMode').value, seed: Number($('seedInput').value) >>> 0, composite: $('compositeRule').checked }; }
 function ruleToUI(rule) { $('penaltyRule').value = rule.penalty; $('returnMode').value = rule.returnMode; $('seedInput').value = rule.seed; $('compositeRule').checked = rule.composite; }
-function resetSelection() { shown = []; material = []; joker.clear(); }
+function resetSelection() { shown = []; material = []; joker.clear(); mode = 'normal'; }
 function snapshot() { return { session, flipped, analyzing, sourceURL: location.href, archives: [...archives].filter(([index]) => index !== session.gameIndex) }; }
 let saveTimer;
 function persist() {
@@ -29,7 +100,7 @@ async function guard(task) {
 }
 async function load(text, gameIndex = 0, rule = ruleFromUI()) {
   const next = await run('create', { text, rule, gameIndex });
-  session = next; archives = new Map(); draft = null; analyzing = false; mode = 'normal'; target = 'shown'; resetSelection(); ruleToUI(session.rule); $('kifuInput').value = text;
+  session = next; archives = new Map(); draft = null; replayDraw = false; analyzing = false; resetSelection(); ruleToUI(session.rule); $('kifuInput').value = text;
   $('workspace').hidden = false; $('importPanel').open = false;
   const notes = session.nodes.flatMap(n => n.state.notes).filter(n => n.includes('順序'));
   message(`${session.games.length}局を読み込みました。${notes.length ? '山札の順序補正を含みます。' : '好きな局面から検討できます。'}`);
@@ -37,7 +108,16 @@ async function load(text, gameIndex = 0, rule = ruleFromUI()) {
 }
 function selectNode(id, analysis = !session.nodes[id].main) {
   if (busy) return;
-  session.current = id; draft = null; analyzing = analysis; resetSelection(); message(''); render(); persist();
+  session.current = id; draft = null; replayDraw = false; analyzing = analysis; resetSelection(); message(''); render(); persist();
+}
+function showRecordedDraw(index) {
+  session.current = index;
+  draft = session.drawFrames[index];
+  replayDraw = true;
+  analyzing = false;
+  resetSelection();
+  message('');
+  render();
 }
 function cardElement(card, state, interactive = false) {
   const button = document.createElement('button'); button.type = 'button'; button.className = 'playing-card';
@@ -65,21 +145,43 @@ function renderHand(container, player, state) {
 function renderSelection() {
   if (!session) return;
   const state = current(), hand = state.hands[state.turn], byId = new Map(hand.map(c => [c.id, c]));
-  $('normalMode').classList.toggle('active', mode === 'normal'); $('normalMode').setAttribute('aria-pressed', String(mode === 'normal'));
-  $('compositeMode').classList.toggle('active', mode === 'composite'); $('compositeMode').setAttribute('aria-pressed', String(mode === 'composite'));
-  $('showTarget').classList.toggle('active', target === 'shown'); $('showTarget').setAttribute('aria-pressed', String(target === 'shown'));
-  $('materialTarget').classList.toggle('active', target === 'material'); $('materialTarget').setAttribute('aria-pressed', String(target === 'material'));
-  for (const id of ['materialTarget', 'multiplyBtn', 'powerBtn', 'materialLabel', 'materialSelection']) $(id).hidden = mode !== 'composite';
-  $('shownSelection').textContent = shown.map(id => byId.get(id)?.rank ?? '').join('') || '—';
-  $('materialSelection').textContent = material.map(t => t.op ?? byId.get(t.id)?.rank ?? '').join('') || '—';
+  const composing = mode === 'composite';
+  $('compositeMode').hidden = composing || !state.rule.composite;
+  $('compositeMode').setAttribute('aria-expanded', String(composing));
+  $('factorField').hidden = !composing;
+  const renderSelected = (card, remove) => {
+    const button = cardElement(card, state);
+    button.disabled = busy || !!state.winner;
+    button.setAttribute('aria-label', `${card.rank} を外す`);
+    button.removeAttribute('aria-pressed');
+    button.onclick = remove;
+    return button;
+  };
+  $('shownSelection').replaceChildren(...shown.map((id, i) =>
+    renderSelected(byId.get(id), () => { shown.splice(i, 1); joker.delete(id); render(); })));
+  if (!shown.length) $('shownSelection').textContent = '手札から見せ札を選択';
+  $('materialSelection').replaceChildren(...material.map((token, i) => {
+    const remove = () => { material.splice(i, 1); joker.delete(token.id); render(); };
+    if (!token.op) return renderSelected(byId.get(token.id), remove);
+    const button = document.createElement('button');
+    button.className = 'ghost-button compact factor-op';
+    button.textContent = token.op === '*' ? '×' : '^';
+    button.setAttribute('aria-label', '演算子を外す');
+    button.onclick = remove;
+    return button;
+  }));
+  if (!material.length) $('materialSelection').textContent = '手札から材料札を選択';
   $('jokerAssignments').replaceChildren();
-  const ids = [...shown, ...material.filter(t => t.id).map(t => t.id)].filter(id => byId.get(id)?.rank === 'X');
+  $('factorJokers').replaceChildren();
+  const ids = [...shown, ...material.filter(t => t.id).map(t => t.id)]
+    .filter(id => byId.get(id)?.rank === 'X' && (composing || shown.length > 1));
   ids.forEach((id, index) => {
     if (!joker.has(id)) joker.set(id, '11');
     const label = document.createElement('label'); label.textContent = `X${index + 1} =`;
     const select = document.createElement('select'); select.setAttribute('aria-label', `X${index + 1}の代入値`);
     for (let i = 0; i <= 13; i++) { const option = document.createElement('option'); option.value = String(i); option.textContent = ({ 1: 'A (1)', 10: 'T (10)', 11: 'J (11)', 12: 'Q (12)', 13: 'K (13)' }[i] ?? String(i)); select.append(option); }
-    select.value = joker.get(id); select.onchange = () => joker.set(id, select.value); label.append(select); $('jokerAssignments').append(label);
+    select.value = joker.get(id); select.onchange = () => joker.set(id, select.value); label.append(select);
+    (shown.includes(id) ? $('jokerAssignments') : $('factorJokers')).append(label);
   });
   $('draftDraw').textContent = state.drawn ? `D(${state.drawn}) ドロー済み` : '';
 }
@@ -113,15 +215,16 @@ function renderButtons() {
   const ancestor = route(session).filter(n => n.main).at(-1);
   $('startBtn').disabled = busy; $('endBtn').disabled = busy; $('mainBtn').disabled = busy;
   $('backBtn').disabled = busy || (node.parent === null && !draft);
-  $('nextBtn').disabled = busy || !node.main || node.id === session.mainEnd || !!draft;
+  $('nextBtn').disabled = busy || !node.main || node.id === session.mainEnd || (!!draft && !replayDraw);
+  $('nextBtn').textContent = node.main && session.drawFrames[node.id] && !draft ? '進む（ドロー）' : '進む（本譜）';
   $('forkBtn').disabled = busy || !!state.winner;
-  $('playBtn').disabled = busy || !!state.winner || !shown.length;
+  $('playBtn').disabled = busy || !!state.winner || !shown.length || (mode === 'composite' && !material.length);
   for (const id of ['passBtn', 'inputPlayBtn', 'applyDeckBtn']) $(id).disabled = busy || !!state.winner;
   $('drawBtn').disabled = busy || !!state.winner || !!state.drawn || !state.deck.length;
   $('compositeMode').disabled = busy || !state.rule.composite;
   $('renameBtn').disabled = busy || node.main;
   for (const button of $('branchList').querySelectorAll('button')) button.disabled = busy;
-  for (const id of ['flipBtn', 'normalMode', 'showTarget', 'materialTarget', 'multiplyBtn', 'powerBtn', 'undoSelectBtn', 'clearBtn', 'saveSessionBtn', 'shareBtn', 'copyRouteBtn', 'saveRouteBtn', 'copyMainBtn']) $(id).disabled = busy;
+  for (const id of ['flipBtn', 'multiplyBtn', 'powerBtn', 'cancelComposite', 'clearBtn', 'saveSessionBtn', 'shareBtn', 'copyRouteBtn', 'saveRouteBtn', 'copyMainBtn']) $(id).disabled = busy;
   $('turnSlider').value = ancestor?.id ?? 0;
 }
 function render() {
@@ -132,7 +235,7 @@ function render() {
   session.games.forEach((game, index) => { const option = document.createElement('option'); option.value = String(index); option.textContent = `第${index + 1}局 ${game.players.join(' vs ')}`; $('gameSelect').append(option); });
   $('gameSelect').value = String(session.gameIndex);
   $('modeBadge').textContent = analyzing || !node.main ? '検討' : '本譜'; $('modeBadge').classList.toggle('analysis', analyzing || !node.main);
-  $('positionLabel').textContent = node.main ? `本譜 ${node.depth}/${session.mainEnd}手` : `検討 ${node.depth}手目`;
+  $('positionLabel').textContent = replayDraw ? `${node.depth + 1}手目 · ドロー後` : node.main ? `本譜 ${node.depth}/${session.mainEnd}手` : `検討 ${node.depth}手目`;
   $('turnSlider').max = session.mainEnd;
   renderHand($('upperHand'), players[1], state); renderHand($('lowerHand'), players[0], state);
   $('fieldCards').replaceChildren();
@@ -151,15 +254,17 @@ function render() {
   const edits = route(session).some(n => !n.line && !n.main);
   $('exportLabel').textContent = `${state.winner ? '終局までの手順' : '検討途中の手順（未終局）'} · rule=通常2人戦 · seed=${state.rule.seed} · leg=検討${edits ? '。山札編集は数譜だけでは再現できません。JSONまたはリンクを使ってください。' : ''}`;
   $('routeText').textContent = exportKifu(session);
-  renderSelection(); renderBranches(); renderButtons();
+  renderSelection(); renderBranches(); renderButtons(); renderTrump();
 }
 function chooseCard(id) {
   if (busy || current().winner) return;
   analyzing = true;
   const existing = shown.indexOf(id), materialIndex = material.findIndex(t => t.id === id);
-  if (existing >= 0) shown.splice(existing, 1);
-  else if (materialIndex >= 0) material.splice(materialIndex, 1);
-  else if (target === 'material' && mode === 'composite') material.push({ id });
+  if (mode === 'composite') {
+    if (existing >= 0) shown.splice(existing, 1);
+    if (materialIndex >= 0) material.splice(materialIndex, 1);
+    else material.push({ id });
+  } else if (existing >= 0) shown.splice(existing, 1);
   else shown.push(id);
   render();
 }
@@ -175,7 +280,7 @@ function selectionInput() {
 }
 async function commit(input) {
   const result = await run('play', { state: current(), input });
-  addNode(session, result.state, result.line, result.line); draft = null; analyzing = true; resetSelection();
+  addNode(session, result.state, result.line, result.line); draft = null; replayDraw = false; analyzing = true; resetSelection();
   message(result.state.notes.at(-1) ?? (result.state.winner ? `${result.state.winner}の勝ちです。` : '検討の着手を保存しました。'));
   render(); persist();
 }
@@ -208,7 +313,7 @@ async function restore(data) {
     if (!Number.isInteger(index) || archived.text !== restored.text || archived.gameIndex !== index) throw new Error('保存された別対局の情報が不正です。');
     saved.set(index, await run('restore', { session: archived }));
   }
-  session = restored; archives = saved; flipped = !!data.flipped; analyzing = data.analyzing ?? !session.nodes[session.current].main; draft = null; mode = 'normal'; target = 'shown'; resetSelection();
+  session = restored; archives = saved; flipped = !!data.flipped; analyzing = data.analyzing ?? !session.nodes[session.current].main; draft = null; replayDraw = false; resetSelection();
   ruleToUI(session.rule); $('kifuInput').value = session.text; $('importPanel').open = false; render(); persist(); message('検討を復元しました。');
 }
 $('loadBtn').onclick = () => guard(() => load($('kifuInput').value));
@@ -219,22 +324,38 @@ $('gameSelect').onchange = () => guard(async () => {
   const index = Number($('gameSelect').value);
   archives.set(session.gameIndex, session);
   const next = archives.get(index) ?? await run('create', { text: session.text, rule: session.rule, gameIndex: index });
-  session = next; draft = null; analyzing = !session.nodes[session.current].main; resetSelection(); render(); persist(); message('対局を切り替えました。各局の検討は保持しています。');
+  session = next; draft = null; replayDraw = false; analyzing = !session.nodes[session.current].main; resetSelection(); render(); persist(); message('対局を切り替えました。各局の検討は保持しています。');
 });
 $('startBtn').onclick = () => selectNode(0);
 $('endBtn').onclick = () => selectNode(session.mainEnd);
-$('backBtn').onclick = () => { if (draft) { draft = null; resetSelection(); render(); message('ドローを取り消しました。'); } else if (session.nodes[session.current].parent !== null) selectNode(session.nodes[session.current].parent, analyzing); };
-$('nextBtn').onclick = () => { const node = session.nodes[session.current]; if (node.main && node.id < session.mainEnd) selectNode(node.id + 1); };
+$('backBtn').onclick = () => {
+  const node = session.nodes[session.current];
+  if (draft) {
+    const recorded = replayDraw;
+    selectNode(node.id, recorded ? false : analyzing);
+    if (!recorded) message('ドローを取り消しました。');
+  } else if (node.main && node.parent !== null && session.drawFrames[node.parent]) {
+    showRecordedDraw(node.parent);
+  } else if (node.parent !== null) selectNode(node.parent, analyzing);
+};
+$('nextBtn').onclick = () => {
+  const node = session.nodes[session.current];
+  if (!node.main || node.id === session.mainEnd) return;
+  if (!draft && session.drawFrames[node.id]) showRecordedDraw(node.id);
+  else selectNode(node.id + 1);
+};
 $('mainBtn').onclick = () => { const ancestor = route(session).filter(n => n.main).at(-1); selectNode(ancestor.id); };
 $('turnSlider').oninput = () => selectNode(Number($('turnSlider').value));
 $('forkBtn').onclick = () => { analyzing = true; render(); message(`${current().turn}の札を選んで着手できます。`); $('movePanel').scrollIntoView({ block: 'nearest', behavior: 'smooth' }); };
 $('flipBtn').onclick = () => { flipped = !flipped; render(); persist(); };
-$('normalMode').onclick = () => { mode = 'normal'; target = 'shown'; resetSelection(); render(); };
-$('compositeMode').onclick = () => { mode = 'composite'; resetSelection(); render(); };
-$('showTarget').onclick = () => { target = 'shown'; renderSelection(); };
-$('materialTarget').onclick = () => { target = 'material'; renderSelection(); };
-for (const [id, op] of [['multiplyBtn', '*'], ['powerBtn', '^']]) $(id).onclick = () => { if (!material.length || material.at(-1).op) { message('演算子の前に材料札を選んでください。', true); return; } material.push({ op }); target = 'material'; renderSelection(); };
-$('undoSelectBtn').onclick = () => { if (target === 'material') material.pop(); else shown.pop(); render(); };
+$('compositeMode').onclick = () => { analyzing = true; mode = 'composite'; render(); };
+$('cancelComposite').onclick = () => {
+  for (const token of material) if (token.id) joker.delete(token.id);
+  material = [];
+  mode = 'normal';
+  render();
+};
+for (const [id, op] of [['multiplyBtn', '*'], ['powerBtn', '^']]) $(id).onclick = () => { if (!material.length || material.at(-1).op) { message('演算子の前に材料札を選んでください。', true); return; } material.push({ op }); renderSelection(); };
 $('clearBtn').onclick = () => { resetSelection(); render(); };
 $('playBtn').onclick = () => guard(() => commit(selectionInput()));
 $('inputPlayBtn').onclick = () => guard(() => commit($('moveInput').value));
